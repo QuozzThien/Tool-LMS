@@ -342,7 +342,7 @@ function lessonKind(model, title) {
   return materialType(model) || 'Học liệu'
 }
 
-const heading = /^Câu(?: hỏi)?\s+(\d+)\s*[:.]\s*(.*)$/iu
+const heading = /^(?:C\u00E2u|C\u00E1u|Cau|Clu)(?: h\u1ECFi)?\s+(\d+)\s*[:.]\s*(.*)$/iu
 const choice = /^([A-D])[.)]\s+(.+)$/u
 const compact = value => value.normalize('NFC').replace(/\s+/gu, ' ').trim()
 
