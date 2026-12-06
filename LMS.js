@@ -28,7 +28,10 @@ function lessonTask(input) {
   const url = new URL(input.url)
   if (url.origin !== origin || url.username || url.password || !/^\/app\/vao-hoc\/[\w-]+\/bai-hoc\/[\w-]+\/?$/.test(url.pathname)) throw Error('Chỉ thêm liên kết học liệu chính thức.')
   return { url: origin+url.pathname.replace(/\/$/,''), course: String(input.course || url.pathname.split('/')[3]).slice(0,160),
-    title: String(input.title || url.pathname.split('/')[5]).slice(0,160) }
+    title: String(input.title || url.pathname.split('/')[5]).slice(0,160),
+    ...(typeof input.chapter==='string' && input.chapter ? {chapter:input.chapter.slice(0,320)} : {}),
+    ...(typeof input.kind==='string' && input.kind ? {kind:input.kind.slice(0,60)} : {}),
+    ...(input.followCompletion===true ? {followCompletion:true} : {}) }
 }
 
 class Scheduler {
@@ -218,7 +221,7 @@ class Engine {
         const signature=JSON.stringify(question && [question.number,question.stem,question.choices])
         if (signature!==this.signature || this.state.status!=='WAITING_USER') {
           if (this.state.status!=='PROCESSING') this.change('PROCESSING')
-          const answer=question && flags.lookup ? await this.io.lookup([question.stem,...question.choices].join('\n'),signal) : null
+          const answer=question && flags.lookup ? await this.io.lookup([question.stem,...question.choices].join('\n'),signal,question) : null
           signal.throwIfAborted()
           if (!this.io.current(task)) { this.pause(); return }
           this.question=question; this.answer=answer; this.signature=signature
@@ -238,6 +241,20 @@ class Engine {
       }
     }
   }
+}
+
+function watchLessonDocument(doc, onChange, panelHost) {
+  let timer
+  function notify() {
+    if (panelHost && !panelHost.isConnected && doc.body) doc.body.append(panelHost)
+    if (timer!==undefined) return
+    timer=setTimeout(()=>{timer=undefined;onChange()},200)
+  }
+  const observer=new MutationObserver(notify)
+  observer.observe(doc.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['src']})
+  const loaded=e=>{if(e.target?.matches?.('iframe,audio,video,source'))notify()}
+  doc.addEventListener('load',loaded,true)
+  return ()=>{observer.disconnect();doc.removeEventListener('load',loaded,true);clearTimeout(timer)}
 }
 
 const catalogPaths = {
@@ -260,14 +277,16 @@ function rowsFrom(payload, kind) {
   if (kind === 'types' && (typeof data === 'number' || typeof data === 'string')) return [{ sectionType: data }]
   if (Array.isArray(data?.tree)) {
     const lessons = []
-    const walk = nodes => {
+    const walk = (nodes, chapter = '') => {
       for (const node of nodes) {
-        if (node.module_id && node.permission?.read !== 0) lessons.push({
+        if ([0, '0', false].includes(node.permission?.read)) continue
+        if (node.module_id) lessons.push({
           title: node.title, id: node.instance || node.id, course: node.course_id,
           courseModule: node.course_module_id, module: node.module_id,
-          classification: materialType(node.detail?.module_model_class), progress: node.completion_state
+          classification: materialType(node.detail?.module_model_class), progress: node.completion_state,
+          chapter, kind: lessonKind(node.detail?.module_model_class, node.title)
         })
-        if (Array.isArray(node.children)) walk(node.children)
+        if (Array.isArray(node.children)) walk(node.children, node.module_id ? chapter : [chapter,node.title].filter(Boolean).join(' › '))
       }
     }
     walk(data.tree)
@@ -308,6 +327,21 @@ function materialType(model) {
   return name || undefined
 }
 
+function lessonKind(model, title) {
+  const type = String(model || '').split('\\').pop().toLowerCase()
+  const label = String(title || '').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
+  if (/cuocthi|exam/.test(type)) return 'Bài thi'
+  if (/audio|podcast/.test(type)) return 'Audio'
+  if (/video/.test(type)) return 'Video'
+  if (/pdf|document|resourcefile/.test(type)) return 'Tài liệu'
+  if (/luyen tap|thuc hanh|bai tap|practice|quiz/.test(label)) return 'Luyện tập'
+  if (/ly thuyet|li thuyet|kien thuc|bai giang|theory/.test(label)) return 'Lý thuyết'
+  if (/audio|podcast/.test(label)) return 'Audio'
+  if (/video/.test(label)) return 'Video'
+  if (/tai lieu|\.pdf\b/.test(label)) return 'Tài liệu'
+  return materialType(model) || 'Học liệu'
+}
+
 const heading = /^Câu(?: hỏi)?\s+(\d+)\s*[:.]\s*(.*)$/iu
 const choice = /^([A-D])[.)]\s+(.+)$/u
 const compact = value => value.normalize('NFC').replace(/\s+/gu, ' ').trim()
@@ -341,6 +375,71 @@ function bankKey(text) {
   return normalize(text).replace(/(?<![\p{L}\p{M}\p{N}_])_{3,}(?![\p{L}\p{M}\p{N}_])/gu, '___')
 }
 
+// On-device OCR using tesseract.js WASM from CDN. No laptop required.
+// Loaded lazily on first use; the worker stays alive until the tool is closed.
+const ocrCdn = {
+  lib: 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.min.js',
+  core: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@7.0.0/',
+  worker: 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/worker.min.js',
+}
+let ocrWorker = null
+let ocrLoading = null
+
+function ensureTesseractLib() {
+  if (typeof Tesseract !== 'undefined') return Promise.resolve()
+  if (!ocrLoading) {
+    ocrLoading = new Promise((resolve, reject) => {
+      const script = document.createElement('script')
+      script.src = ocrCdn.lib
+      script.crossOrigin = 'anonymous'
+      script.onload = resolve
+      script.onerror = () => {
+        ocrLoading = null
+        reject(Object.assign(Error('Không tải được thư viện OCR từ CDN.'),
+          { publicMessage: 'Không tải được thư viện OCR. Kiểm tra kết nối mạng.' }))
+      }
+      document.head.append(script)
+    })
+  }
+  return ocrLoading
+}
+
+async function getOcrWorker() {
+  await ensureTesseractLib()
+  if (ocrWorker) return ocrWorker
+  ocrWorker = await Tesseract.createWorker('vie+eng', 1, {
+    corePath: ocrCdn.core,
+    workerPath: ocrCdn.worker,
+    cacheMethod: 'none',
+    workerBlobURL: true,
+  })
+  await ocrWorker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK })
+  return ocrWorker
+}
+
+async function ocrImageFile(file) {
+  const worker = await getOcrWorker()
+  const bitmap = await createImageBitmap(file)
+  // Downscale large screenshots to bound memory on phones.
+  const maxSide = 1600
+  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height))
+  const w = Math.round(bitmap.width * scale)
+  const h = Math.round(bitmap.height * scale)
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  ctx.drawImage(bitmap, 0, 0, w, h)
+  bitmap.close()
+  const { data } = await worker.recognize(canvas)
+  return { text: data.text.trim(), confidence: data.confidence }
+}
+
+function terminateOcr() {
+  if (ocrWorker) { ocrWorker.terminate(); ocrWorker = null }
+  ocrLoading = null
+}
+
 const prefix = 'vnedu.tool-lms.v1.'
 const colors = [['Xanh lá','#00ff9c'],['Lam','#00e5ff'],['Hồng','#ff2bd6'],['Hổ phách','#ffb000'],['Đỏ','#ff3b3b']]
 const defaults = {text:'ACCESS GRANTED',color:colors[0][1],splash:true,rain:true}
@@ -356,6 +455,8 @@ let bank = stored('bank', [])
 let courses = [], lessons = [], courseId = '', reportedProgress = ''
 let catalogRequest, lastRoute = location.pathname, interval, introCleanup
 let readHint = '', lastLog = '', lastModel = ''
+let material = null, catalogueFor = '', materialRows = []
+let completionWatch = null
 const host = document.createElement('aside')
 const root = host.attachShadow({mode:'open'})
 const node = (tag, cls, text) => {
@@ -426,7 +527,30 @@ function notice(message) {
   refresh()
 }
 const fail = message => Object.assign(Error(message),{publicMessage:message})
-const currentTask = task => location.origin + location.pathname.replace(/\/$/,'') === task.url
+// Keep the controller alive when an official lesson link reloads the document.
+let studyTab
+function studyDocument() {
+  if (!studyTab) return document
+  try {
+    if (!studyTab.closed && studyTab.location.origin === origin) return studyTab.document
+  } catch { /* A login redirect can leave the school origin. */ }
+  return null
+}
+function currentTask(task) {
+  const doc = studyDocument()
+  return !!doc && origin + doc.location.pathname.replace(/\/$/,'') === task.url
+}
+function openStudyTab(task, separate = false) {
+  if (!task || currentTask(task) && (!separate || studyTab)) return
+  if (!separate && location.origin + location.pathname.replace(/\/$/,'') === task.url) {
+    studyTab = null
+    return
+  }
+  // Called synchronously by Start/Resume/Next, while the user gesture is active.
+  if (studyTab && studyDocument()) studyTab.location.assign(task.url)
+  else studyTab = window.open(task.url, '_blank')
+  if (!studyTab) throw fail('Brave chưa mở được tab học liệu. Cho phép mở tab hoặc mở bài rồi chạy AUTO.')
+}
 function loadState() {
   const state = stored('engine', {})
   let queue = []
@@ -435,7 +559,8 @@ function loadState() {
   return {version:1,status:queue.length ? (inactive ? state.status : 'PAUSED') : 'IDLE',
     flags:{...flags},queue,ui:uiSettings(state.ui)}
 }
-function accessibleDocs(doc = document) {
+function accessibleDocs(doc = studyDocument()) {
+  if (!doc) return []
   const docs = [doc]
   for (const frame of doc.querySelectorAll('iframe')) {
     if (!frame.checkVisibility() || !frame.getBoundingClientRect().height) continue
@@ -443,12 +568,45 @@ function accessibleDocs(doc = document) {
   }
   return docs
 }
-function readVisible() {
+function mediaElement() {
   for (const doc of accessibleDocs().reverse()) {
-    const text = doc.body?.innerText || ''
-    const blocks = text.split(/(?=^Câu(?: hỏi)?\s+\d+\s*[:.])/imu)
-    const candidates = blocks.map(questionFromOCR).filter(Boolean)
-    if (candidates.length === 1) { readHint = ''; return candidates[0] }
+    for (const el of doc.querySelectorAll('video,audio')) {
+      if (el.checkVisibility() || el.tagName==='AUDIO' && !el.paused) return el
+    }
+  }
+  return null
+}
+function visibleTheory() {
+  for (const doc of accessibleDocs().reverse()) {
+    const section=doc.querySelector('article,[role="document"],.lesson-content,.learning-content') ||
+      (doc!==studyDocument() ? doc.body : null)
+    if (!section) continue
+    const text=[...section.querySelectorAll('h1,h2,h3,p,li')].filter(el=>el.checkVisibility() && !el.closest('nav,header,footer,aside'))
+      .map(el=>el.innerText.trim()).filter(Boolean)
+    if (text.length) return [...new Set(text)].slice(0,3).join(' ').slice(0,450)
+  }
+  return ''
+}
+function readVisible() {
+  if (['Lý thuyết','Audio','Video','Tài liệu'].includes(material?.kind)) {
+    const media=mediaElement()
+    const excerpt=visibleTheory()
+    readHint=[material.kind,media && (media.tagName.toLowerCase()+' · '+(media.ended?'Đã phát hết':media.paused?'Tạm dừng':'Đang phát')+' · '+media.playbackRate+'×'),
+      excerpt || (media?'':'Mở nội dung trong trình phát nhúng.')].filter(Boolean).join('\n')
+    return null
+  }
+  for (const doc of accessibleDocs().reverse()) {
+    const roots=[doc]
+    const candidates=new Map()
+    for (const root of roots) {
+      for(const el of root.querySelectorAll('*'))if(el!==host && el.shadowRoot && el.checkVisibility())roots.push(el.shadowRoot)
+      const text=root.body?.innerText ?? [...root.children].filter(el=>el.checkVisibility()).map(el=>el.innerText||'').join('\n')
+      for(const block of text.split(/(?=^Câu(?: hỏi)?\s+\d+\s*[:.])/imu)){
+        const q=questionFromOCR(block)
+        if(q)candidates.set(JSON.stringify(q),q)
+      }
+    }
+    if (candidates.size === 1) { readHint = ''; return candidates.values().next().value }
   }
   readHint = 'Chưa đọc được một câu đầy đủ. Bạn có thể dán câu trong TRA CỨU.'
   return null
@@ -460,12 +618,26 @@ function lookup(text) {
 }
 const engine = new Engine({load:loadState, save:s => save('engine',s)},{
   current:currentTask, online:() => navigator.onLine,
-  open(task, signal) {
-    signal.throwIfAborted()
-    if (currentTask(task)) return
-    const link = [...document.links].find(a => a.href === task.url)
-    if (link) link.click()
-    else location.assign(task.url)
+  async open(task, signal) {
+    const deadline = Date.now()+15000
+    while (!currentTask(task)) {
+      signal.throwIfAborted()
+      if (!studyTab || studyTab.closed || Date.now() >= deadline) {
+        throw Object.assign(Error('Kiểm tra tab học liệu và chọn RESUME để đọc tiếp.'),{permanent:true})
+      }
+      await new Promise(resolve => setTimeout(resolve,150))
+    }
+    const [, , , id,, lessonId]=new URL(task.url).pathname.split('/')
+    material=task
+    if(catalogueFor!==id){
+      try {
+        const rows=await requestRows('lessons',{course_id:id,use_instance_as_id:'true'},signal)
+        signal.throwIfAborted()
+        materialRows=rows
+        catalogueFor=id
+      } catch(error){if(signal.aborted)throw error}
+    }
+    if(catalogueFor===id)material=materialRows.find(row=>String(row.id)===lessonId) || task
   },
   read:readVisible, lookup
 })
@@ -481,8 +653,22 @@ function enqueueCurrent() {
   try { engine.enqueue({url:location.href,title:document.title}) }
   catch { throw fail('Mở một học liệu hoặc thêm học liệu vào hàng đợi trước.') }
 }
-function start() { if (!engine.state.queue.length) enqueueCurrent(); engine.start(); return tick() }
-function stop() { catalogRequest?.abort(); engine.stop(); refresh() }
+function start() {
+  if (!engine.state.queue.length) enqueueCurrent()
+  const first=engine.state.queue[0]
+  openStudyTab(first, first.followCompletion && engine.state.queue.length>1)
+  completionWatch=null
+  engine.start()
+  return tick()
+}
+function resume() {
+  const first=engine.state.queue[0]
+  openStudyTab(first, first?.followCompletion && engine.state.queue.length>1)
+  completionWatch=null
+  engine.resume()
+  return tick()
+}
+function stop() { completionWatch=null; catalogRequest?.abort(); engine.stop(); refresh() }
 function rescan() {
   if (engine.state.status === 'WAITING_USER') { engine.pause(); engine.resume() }
   if (['RESUMING','SCANNING'].includes(engine.state.status)) return tick()
@@ -493,24 +679,28 @@ function rescan() {
 }
 const toggle = button('Bật theo dõi',() => {
   if (active()) return stop()
-  if (['PAUSED','ERROR'].includes(engine.state.status)) {engine.resume();return tick()}
+  if (['PAUSED','ERROR'].includes(engine.state.status)) return resume()
   return start()
 })
 home.append(toggle,button('Quét lại',rescan))
 const active = () => ['SCANNING','RESUMING','WAITING_USER','PROCESSING'].includes(engine.state.status)
 const auto = pages.get('AUTO'), controls = node('div','lms-grid'), monitor = node('div','lms-card')
-const startButton = button('START',start,'go'), pauseButton = button('PAUSE',() => engine.pause())
-const resumeButton = button('RESUME',async () => {engine.resume();await tick()}), stopButton = button('STOP',stop,'no')
+const startButton = button('START',start,'go'), pauseButton = button('PAUSE',() => {completionWatch=null;engine.pause()})
+const resumeButton = button('RESUME',resume), stopButton = button('STOP',stop,'no')
 controls.append(startButton,pauseButton,resumeButton,stopButton)
-const next = button('Học liệu kế tiếp',async () => {engine.next(); await tick()})
+const next = button('Học liệu kế tiếp',async () => {
+  openStudyTab(engine.state.queue[1])
+  engine.next()
+  await tick()
+})
 const logView = node('pre','lms-res'), autoLog = node('pre','lms-res')
 const copy = () => navigator.clipboard.writeText(engine.log.map(row => row.at+' '+row.event).join('\n'))
 auto.append(controls,monitor,next,autoLog,button('Sao chép nhật ký',copy))
 pages.get('NHẬT KÝ').append(logView,button('Sao chép nhật ký',copy))
-async function requestRows(kind, fields) {
+async function requestRows(kind, fields, taskSignal) {
   catalogRequest?.abort()
   const request = catalogRequest = new AbortController()
-  const signal = AbortSignal.any([life.signal,request.signal,AbortSignal.timeout(15000)])
+  const signal = AbortSignal.any([life.signal,request.signal,AbortSignal.timeout(15000),...(taskSignal?[taskSignal]:[])])
   const url = new URL(catalogPaths[kind], origin)
   const coursesRequest = kind === 'courses'
   const form = new FormData()
@@ -540,10 +730,24 @@ async function getLessons(course) {
   const rows = await requestRows('lessons',{course_id:String(course.id),use_instance_as_id:'true'})
   lessons = rows
   courseId = String(course.id)
+  catalogueFor=courseId
+  materialRows=rows
   reportedProgress = rows.filter(r=>r.progress != null).map(r=>r.title+' · '+String(r.progress)).join('\n')
-  lessonList.replaceChildren(...rows.map(row => {
-    const task = {title:row.title,course:course.title,url:origin+'/app/vao-hoc/'+courseId+'/bai-hoc/'+row.id}
-    const item = node('div','lms-card',row.title)
+  const makeTask=row=>({title:row.title,course:course.title,chapter:row.chapter,kind:row.kind,url:origin+'/app/vao-hoc/'+course.id+'/bai-hoc/'+row.id})
+  lessonList.replaceChildren(...rows.map((row,index) => {
+    const task = makeTask(row)
+    const item = node('div','lms-card',[row.chapter,row.title,row.kind].filter(Boolean).join(' · '))
+    item.dataset.lessonUrl = task.url
+    if(row.chapter && rows[index-1]?.chapter!==row.chapter){
+      const chapter=[]
+      for(let i=index;i<rows.length && rows[i].chapter===row.chapter;i++){
+        if(['Lý thuyết','Luyện tập','Tài liệu','Audio','Video'].includes(rows[i].kind))chapter.push(rows[i])
+      }
+      if(chapter.length)item.append(button('Xếp hàng theo chương',()=>{
+        for(const lesson of chapter)engine.enqueue({...makeTask(lesson),followCompletion:true})
+        notice('Đã xếp theo thứ tự chương. AUTO theo dõi trạng thái hoàn thành do LMS trả về.')
+      }))
+    }
     item.append(button('Thêm vào hàng đợi',() => {engine.enqueue(task);notice('Đã thêm học liệu')}),button('Mở học liệu',() => {
       const checked = lessonTask(task)
       location.assign(checked.url)
@@ -562,17 +766,36 @@ const search = node('textarea','lms-in')
 search.placeholder = 'Dán câu hỏi và các lựa chọn'
 search.setAttribute('aria-label','Nội dung cần tra')
 const queryAnswer = node('div','lms-card','Tra cứu trong ngân hàng đã nhập trên máy.')
+const ocrFile = node('input','lms-in')
+ocrFile.type = 'file'; ocrFile.accept = 'image/*'; ocrFile.setAttribute('aria-label','Chọn ảnh chụp câu hỏi')
 pages.get('TRA CỨU').append(search,button('Đọc câu hiện tại',() => {
   const q = readVisible()
   if (q) search.value = [q.stem,...q.choices].join('\n')
   queryAnswer.textContent = q ? 'Đã đọc câu '+q.number : readHint
+}),ocrFile,button('OCR ảnh trên máy',async () => {
+  const f = ocrFile.files[0]
+  if (!f) throw fail('Chọn ảnh chụp màn hình câu hỏi trước.')
+  notice('Đang OCR…')
+  try {
+    const { text } = await ocrImageFile(f)
+    const q = questionFromOCR(text)
+    if (q) {
+      search.value = [q.stem,...q.choices].join('\n')
+      queryAnswer.textContent = 'Đã đọc câu '+q.number+' từ ảnh. Tra ngân hàng để xem lời giải.'
+    } else {
+      search.value = text.slice(0,500)
+      queryAnswer.textContent = 'OCR xong nhưng chưa nhận dạng được cấu trúc câu. Kiểm tra nội dung và tra thủ công.'
+    }
+  } catch (error) {
+    throw fail(error.publicMessage || 'OCR thất bại. Kiểm tra kết nối mạng hoặc thử ảnh khác.')
+  } finally { notice('Sẵn sàng') }
 }),button('Tra ngân hàng',() => {
   const q = questionFromOCR(search.value)
   queryAnswer.textContent = lookup(q ? [q.stem,...q.choices].join('\n') : search.value)?.explanation || 'Chưa có lời giải khớp trong ngân hàng.'
 }),queryAnswer)
 const speedPage = pages.get('TỐC ĐỘ')
 for (const speed of [0.75,1,1.25,1.5]) speedPage.append(button(speed+'×',() => {
-  const video = accessibleDocs().flatMap(doc => [...doc.querySelectorAll('video')]).find(v => v.checkVisibility() && v.getBoundingClientRect().height)
+  const video = mediaElement()
   if (!video) throw fail('Dùng điều khiển trong trình phát của học liệu này.')
   video.playbackRate = speed
   notice('Tốc độ phát '+video.playbackRate+'×')
@@ -705,26 +928,58 @@ back.onclick=()=>{if(historyStack.length>1)historyStack.pop();renderPage()}
 listen(window,'lms-menu',()=>toggleOpen(!ui.classList.contains('open')))
 listen(window,'resize',()=>{if(engine.state.ui.x!=null)place(engine.state.ui.x,engine.state.ui.y)})
 let ticking=false
+async function advanceOnCompletion() {
+  const task=engine.state.queue[0]
+  if(!task?.followCompletion || engine.state.status!=='WAITING_USER' || !currentTask(task) || catalogRequest)return
+  if(completionWatch?.task!==task)completionWatch={task,at:0,sawIncomplete:false}
+  const watch=completionWatch
+  if(Date.now()<watch.at)return
+  watch.at=Date.now()+15000
+  const [, , , course,, lesson]=new URL(task.url).pathname.split('/')
+  let rows
+  try{rows=await requestRows('lessons',{course_id:course,use_instance_as_id:'true'})}
+  catch{return}
+  if(watch!==completionWatch || engine.state.status!=='WAITING_USER' || engine.state.queue[0]!==task || !currentTask(task))return
+  const progress=rows.find(r=>String(r.id)===lesson)?.progress
+  if(progress===0 || progress==='0')watch.sawIncomplete=true
+  if(!watch.sawIncomplete || (progress!==1 && progress!=='1'))return
+  const following=engine.state.queue[1]
+  if(following && (!studyTab || studyTab.closed)){watch.sawIncomplete=false;notice('LMS đã ghi hoàn thành. Chọn Học liệu kế tiếp trong hàng đợi.');return}
+  if(following)openStudyTab(following,true)
+  engine.next()
+  completionWatch=null
+}
 async function tick() {
   if (ticking || life.signal.aborted) return
   ticking=true
   try {
+    const doc=studyDocument()
+    if(doc!==observedStudyDoc){
+      detachStudy?.()
+      observedStudyDoc=doc
+      detachStudy=doc && doc!==document ? watchLessonDocument(doc,tick) : null
+    }
     if (lastRoute!==location.pathname) {
       lastRoute=location.pathname
       catalogRequest?.abort();readHint=''
       if (active() && engine.state.queue[0] && !currentTask(engine.state.queue[0])) engine.pause()
     }
     await engine.tick()
+    await advanceOnCompletion()
     refresh()
   } finally { ticking=false }
 }
 function dispose() {
   if (life.signal.aborted) return
-  life.abort();catalogRequest?.abort();engine.scheduler.cancel();clearInterval(interval);introCleanup?.()
+  life.abort();detachController();detachStudy?.();catalogRequest?.abort();engine.scheduler.cancel();clearInterval(interval);introCleanup?.();terminateOcr()
   host.remove();delete window.__LMS_LOADED__
 }
 listen(window,'pagehide',e=>{if(!e.persisted)dispose();else if(active())engine.pause()})
 listen(window,'popstate',tick)
+listen(window,'hashchange',tick)
+if(window.navigation)listen(window.navigation,'currententrychange',tick)
+let observedStudyDoc=null,detachStudy=null
+const detachController=watchLessonDocument(document,tick,host)
 pages.get('LMS//ASSISTANT').append(button('Đóng công cụ',()=>{stop();dispose()}))
 window.__LMS_LOADED__ = true
 applyTheme();renderPage();refresh()
